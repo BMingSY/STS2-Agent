@@ -341,6 +341,11 @@ internal static class DecisionWindowService
             return choices;
         }
 
+        if (phase != "combat")
+        {
+            AddRunPotionChoices(choices, state, actions, phase);
+        }
+
         switch (phase)
         {
             case "combat":
@@ -1025,6 +1030,91 @@ internal static class DecisionWindowService
         }
     }
 
+    private static void AddRunPotionChoices(
+        List<DecisionChoicePayload> choices,
+        GameStatePayload state,
+        HashSet<string> actions,
+        string phase)
+    {
+        if (state.run == null)
+        {
+            return;
+        }
+
+        var scope = string.IsNullOrWhiteSpace(phase) ? "run" : phase;
+
+        if (actions.Contains("use_potion"))
+        {
+            foreach (var potion in state.run.potions.Where(potion => potion.can_use))
+            {
+                if (potion.requires_target && potion.valid_target_indices.Length > 0)
+                {
+                    foreach (var targetIndex in potion.valid_target_indices)
+                    {
+                        var targetRef = $"{NormalizeTargetSpace(potion.target_index_space)}:{targetIndex}";
+                        choices.Add(IndexChoice(
+                            $"{scope}:use_potion:{potion.index}:{targetRef}",
+                            "use_potion",
+                            $"Use potion {potion.name ?? potion.potion_id ?? potion.index.ToString()} on {targetRef}",
+                            potion.description,
+                            "use_potion",
+                            state.screen,
+                            optionIndex: potion.index,
+                            targetIndex: targetIndex,
+                            sourceExtra: new Dictionary<string, object?>
+                            {
+                                ["potion_id"] = potion.potion_id,
+                                ["target_ref"] = targetRef,
+                                ["usage"] = potion.usage
+                            }));
+                    }
+                }
+                else
+                {
+                    choices.Add(IndexChoice(
+                        $"{scope}:use_potion:{potion.index}",
+                        "use_potion",
+                        $"Use potion {potion.name ?? potion.potion_id ?? potion.index.ToString()}",
+                        potion.description,
+                        "use_potion",
+                        state.screen,
+                        optionIndex: potion.index,
+                        sourceExtra: new Dictionary<string, object?>
+                        {
+                            ["potion_id"] = potion.potion_id,
+                            ["usage"] = potion.usage
+                        }));
+                }
+            }
+        }
+
+        if (actions.Contains("discard_potion"))
+        {
+            var hasPotionReward = state.reward?.rewards.Any(reward =>
+                string.Equals(reward.reward_type, "Potion", StringComparison.OrdinalIgnoreCase)) == true;
+
+            foreach (var potion in state.run.potions.Where(potion => potion.can_discard))
+            {
+                choices.Add(IndexChoice(
+                    $"{scope}:discard_potion:{potion.index}",
+                    "discard_potion",
+                    hasPotionReward
+                        ? $"Discard potion {potion.name ?? potion.potion_id ?? potion.index.ToString()} to make room"
+                        : $"Discard potion {potion.name ?? potion.potion_id ?? potion.index.ToString()}",
+                    potion.description,
+                    "discard_potion",
+                    state.screen,
+                    optionIndex: potion.index,
+                    riskTags: new[] { "irreversible" },
+                    sourceExtra: new Dictionary<string, object?>
+                    {
+                        ["potion_id"] = potion.potion_id,
+                        ["opens_reward_potion_slot"] = hasPotionReward
+                    }));
+            }
+        }
+    }
+
     private static void AddMapChoices(List<DecisionChoicePayload> choices, GameStatePayload state)
     {
         if (state.map == null)
@@ -1125,18 +1215,21 @@ internal static class DecisionWindowService
             }
         }
 
-        if (reward.can_proceed &&
-            reward.rewards.All(option => !option.claimable) &&
-            reward.card_options.Length == 0 &&
-            reward.alternatives.Length == 0)
+        if (reward.can_proceed && actions.Contains("skip_rewards_and_proceed"))
         {
+            var hasRemainingRewards = reward.rewards.Any(option => option.claimable);
             choices.Add(NoArgChoice(
                 "reward:proceed",
                 "proceed",
-                "Proceed",
-                null,
-                "collect_rewards_and_proceed",
-                state.screen));
+                hasRemainingRewards ? "Skip remaining rewards and proceed" : "Proceed",
+                hasRemainingRewards ? "Leave any remaining reward items unclaimed and return to the map." : null,
+                "skip_rewards_and_proceed",
+                state.screen,
+                hasRemainingRewards ? new[] { "irreversible" } : null,
+                new Dictionary<string, object?>
+                {
+                    ["skips_remaining_rewards"] = hasRemainingRewards
+                }));
         }
     }
 
@@ -1716,8 +1809,18 @@ internal static class DecisionWindowService
             ["block"] = combat?.player.block,
             ["energy"] = combat?.player.energy,
             ["stars"] = combat?.player.stars,
+            ["cards_played_this_turn"] = combat?.cards_played_this_turn,
             ["gold"] = run?.gold,
             ["incoming_damage"] = combat?.incoming_damage,
+            ["draw_pile_count"] = combat?.piles.draw.count,
+            ["discard_pile_count"] = combat?.piles.discard.count,
+            ["exhaust_pile_count"] = combat?.piles.exhaust.count,
+            ["draw_pile_non_attack_count"] = combat?.piles.draw.non_attack_count,
+            ["draw_pile_skill_count"] = combat?.piles.draw.skill_count,
+            ["draw_pile_block_card_count"] = combat?.piles.draw.block_card_count,
+            ["draw_pile_defensive_out_count"] = combat?.piles.draw.defensive_out_count,
+            ["draw_pile_non_attack_defensive_out_count"] = combat?.piles.draw.non_attack_defensive_out_count,
+            ["draw_pile_skill_defensive_out_count"] = combat?.piles.draw.skill_defensive_out_count,
             ["player_powers"] = combat == null ? null : FormatPowers(combat.player.powers),
             ["enemy_powers"] = combat == null
                 ? null
@@ -2321,6 +2424,14 @@ internal static class DecisionWindowService
                 Add("cards", card.card_id);
             }
 
+            foreach (var pile in new[] { state.combat.piles.draw, state.combat.piles.discard, state.combat.piles.exhaust })
+            {
+                foreach (var stack in pile.stacks)
+                {
+                    Add("cards", stack.card_id);
+                }
+            }
+
             foreach (var enemy in state.combat.enemies)
             {
                 Add("monsters", enemy.enemy_id);
@@ -2699,6 +2810,22 @@ internal static class DecisionWindowService
             collectionIndex[id.ToLowerInvariant()] = item;
         }
 
+        void AddIfMissing(string collection, string? id, Dictionary<string, object?> item)
+        {
+            if (string.IsNullOrWhiteSpace(id))
+            {
+                return;
+            }
+
+            if (indexes.TryGetValue(collection, out var collectionIndex) &&
+                collectionIndex.ContainsKey(id))
+            {
+                return;
+            }
+
+            Add(collection, id, item);
+        }
+
         if (state.combat != null)
         {
             foreach (var card in state.combat.hand)
@@ -2720,6 +2847,32 @@ internal static class DecisionWindowService
                     ["keywords"] = card.keywords,
                     ["mods"] = card.mods
                 });
+            }
+
+            foreach (var pile in new[] { state.combat.piles.draw, state.combat.piles.discard, state.combat.piles.exhaust })
+            {
+                foreach (var stack in pile.stacks)
+                {
+                    AddIfMissing("cards", stack.card_id, new Dictionary<string, object?>
+                    {
+                        ["id"] = stack.card_id,
+                        ["name"] = stack.name,
+                        ["description"] = stack.rules_text,
+                        ["type"] = stack.card_type,
+                        ["rarity"] = stack.rarity,
+                        ["cost"] = stack.energy_cost,
+                        ["star_cost"] = stack.star_cost,
+                        ["is_x_cost"] = stack.costs_x,
+                        ["is_x_star_cost"] = stack.star_costs_x,
+                        ["pile"] = pile.pile,
+                        ["pile_count"] = stack.count,
+                        ["non_attack"] = stack.non_attack,
+                        ["block_card"] = stack.block_card,
+                        ["defensive_out"] = stack.defensive_out,
+                        ["keywords"] = stack.keywords,
+                        ["mods"] = stack.mods
+                    });
+                }
             }
 
             foreach (var enemy in state.combat.enemies)
@@ -3398,7 +3551,8 @@ internal static class DecisionWindowService
 
         if (combat.hand.Length == 0 &&
             choices.Count > 0 &&
-            choices.All(choice => choice.kind == "end_turn"))
+            choices.All(choice => choice.kind == "end_turn") &&
+            combat.cards_played_this_turn == 0)
         {
             return true;
         }

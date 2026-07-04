@@ -353,8 +353,10 @@ internal sealed class GameEventService
             var routeDecisionRequired = actionSet.Contains("choose_map_node");
             var rewardDecisionRequired = state.screen == "REWARD" ||
                                          actionSet.Contains("collect_rewards_and_proceed") ||
+                                         actionSet.Contains("skip_rewards_and_proceed") ||
                                          actionSet.Contains("claim_reward") ||
-                                         actionSet.Contains("choose_reward_card");
+                                         actionSet.Contains("choose_reward_card") ||
+                                         actionSet.Contains("skip_reward_cards");
 
             return new StateDigest
             {

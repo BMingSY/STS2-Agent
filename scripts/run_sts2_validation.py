@@ -256,6 +256,82 @@ def test_player_summaries(
         failures.append(f"{label} player_id values must be unique")
 
 
+def test_combat_piles_contract(failures: list[str], combat: dict[str, Any]) -> None:
+    piles = combat.get("piles")
+    if not isinstance(piles, dict):
+        failures.append("combat.piles should be present during combat")
+        return
+
+    for pile_name in ("draw", "discard", "exhaust"):
+        pile = piles.get(pile_name)
+        if not isinstance(pile, dict):
+            failures.append(f"combat.piles.{pile_name} should be an object")
+            continue
+
+        count = to_int(pile.get("count"), 0)
+        stacks = list(pile.get("stacks") or [])
+        shown_stack_count = to_int(pile.get("shown_stack_count"), len(stacks))
+        stack_count = to_int(pile.get("stack_count"), len(stacks))
+        omitted_stack_count = to_int(pile.get("omitted_stack_count"), 0)
+        truncated = bool(pile.get("truncated"))
+
+        if count < 0:
+            failures.append(f"combat.piles.{pile_name}.count should never be negative")
+        if shown_stack_count != len(stacks):
+            failures.append(f"combat.piles.{pile_name}.shown_stack_count should equal len(stacks)")
+        if stack_count < shown_stack_count:
+            failures.append(f"combat.piles.{pile_name}.stack_count should be >= shown_stack_count")
+        if truncated and omitted_stack_count != stack_count - shown_stack_count:
+            failures.append(f"combat.piles.{pile_name}.omitted_stack_count should match hidden stack count")
+        if not truncated and omitted_stack_count != 0:
+            failures.append(f"combat.piles.{pile_name}.omitted_stack_count should be 0 when not truncated")
+
+        counts_by_type = pile.get("counts_by_type") or {}
+        if isinstance(counts_by_type, dict):
+            typed_total = sum(max(0, to_int(value, 0)) for value in counts_by_type.values())
+            if typed_total != count:
+                failures.append(f"combat.piles.{pile_name}.counts_by_type total should equal count")
+        else:
+            failures.append(f"combat.piles.{pile_name}.counts_by_type should be an object")
+
+        stack_total = 0
+        for stack in stacks:
+            if not isinstance(stack, dict):
+                failures.append(f"combat.piles.{pile_name}.stacks[] entries should be objects")
+                continue
+
+            stack_card_id = str(stack.get("card_id") or "").strip()
+            stack_count_value = to_int(stack.get("count"), 0)
+            stack_total += max(0, stack_count_value)
+            if not stack_card_id:
+                failures.append(f"combat.piles.{pile_name}.stacks[] entries should expose card_id")
+            if stack_count_value <= 0:
+                failures.append(f"combat.piles.{pile_name}.stacks[] entries should have positive count")
+            if str(stack.get("card_type") or "").lower() == "attack" and stack.get("non_attack"):
+                failures.append(f"combat.piles.{pile_name}.stacks[] attack entries should not be marked non_attack")
+
+        if not truncated and stack_total != count:
+            failures.append(f"combat.piles.{pile_name}.stacks count total should equal count when not truncated")
+        if truncated and stack_total > count:
+            failures.append(f"combat.piles.{pile_name}.shown stacks count total should not exceed count")
+
+        for field_name in (
+            "attack_count",
+            "skill_count",
+            "power_count",
+            "status_count",
+            "curse_count",
+            "non_attack_count",
+            "block_card_count",
+            "defensive_out_count",
+            "non_attack_defensive_out_count",
+            "skill_defensive_out_count",
+        ):
+            field_value = to_int(pile.get(field_name), 0)
+            if field_value < 0 or field_value > count:
+                failures.append(f"combat.piles.{pile_name}.{field_name} should be between 0 and count")
+
+
 def test_indexed_target_contract(
     failures: list[str],
     payload: dict[str, Any],
@@ -471,7 +547,6 @@ def evaluate_state_invariants(client: ApiClient) -> dict[str, Any]:
 
     reward = state.get("reward")
     if reward is not None:
-        add_missing_action_failure(failures, action_set, "collect_rewards_and_proceed", "reward payload is present")
         add_forbidden_action_failure(
             failures,
             action_set,
@@ -480,17 +555,32 @@ def evaluate_state_invariants(client: ApiClient) -> dict[str, Any]:
         )
 
         if reward.get("pending_card_choice"):
+            add_forbidden_action_failure(
+                failures,
+                action_set,
+                "collect_rewards_and_proceed",
+                "card reward choices must be resolved explicitly",
+            )
             if list(reward.get("card_options") or []):
                 add_missing_action_failure(failures, action_set, "choose_reward_card", "reward.card_options[] is populated")
             if list(reward.get("alternatives") or []):
                 add_missing_action_failure(failures, action_set, "skip_reward_cards", "reward.alternatives[] is populated")
-        elif any(item.get("claimable") for item in list(reward.get("rewards") or [])):
-            add_missing_action_failure(
-                failures,
-                action_set,
-                "claim_reward",
-                "reward.rewards[] still contains claimable items",
-            )
+        else:
+            add_missing_action_failure(failures, action_set, "collect_rewards_and_proceed", "reward payload is present")
+            if reward.get("can_proceed"):
+                add_missing_action_failure(
+                    failures,
+                    action_set,
+                    "skip_rewards_and_proceed",
+                    "reward.can_proceed=true",
+                )
+            if any(item.get("claimable") for item in list(reward.get("rewards") or [])):
+                add_missing_action_failure(
+                    failures,
+                    action_set,
+                    "claim_reward",
+                    "reward.rewards[] still contains claimable items",
+                )
 
     map_payload = state.get("map")
     if map_payload is not None and list(map_payload.get("available_nodes") or []):
@@ -929,6 +1019,8 @@ def evaluate_state_invariants(client: ApiClient) -> dict[str, Any]:
         if combat_players:
             test_player_summaries(failures, combat_players, "combat.players")
 
+        test_combat_piles_contract(failures, combat)
+
         hand = list(combat.get("hand") or [])
         if any(card.get("playable") for card in hand):
             if combat_selection_active:
@@ -1140,15 +1232,28 @@ def continue_from_main_menu_if_needed(client: ApiClient, state: dict[str, Any], 
 
 def collect_rewards_if_needed(client: ApiClient, state: dict[str, Any], *, attempts: int, delay_ms: int) -> dict[str, Any]:
     current = state
-    while current.get("screen") == "REWARD":
+    while current.get("screen") == "REWARD" or current.get("reward") is not None:
+        reward = current.get("reward") if isinstance(current.get("reward"), dict) else {}
+
+        if reward.get("pending_card_choice"):
+            assert_action_available(current, "skip_reward_cards")
+            response = ensure_action_ok(client.action("skip_reward_cards"), "skip_reward_cards")
+            current = response["data"].get("state") or current
+            continue
+
+        if reward.get("can_proceed") and "skip_rewards_and_proceed" in set(current.get("available_actions") or []):
+            response = ensure_action_ok(client.action("skip_rewards_and_proceed"), "skip_rewards_and_proceed")
+            current = response["data"].get("state") or current
+            if current.get("screen") != "REWARD" and current.get("reward") is None:
+                break
+            continue
+
         assert_action_available(current, "collect_rewards_and_proceed")
-        ensure_action_ok(client.action("collect_rewards_and_proceed"), "collect_rewards_and_proceed")
-        current = client.wait_for_state(
-            "leave REWARD",
-            lambda candidate: candidate.get("screen") != "REWARD",
-            attempts=attempts,
-            delay_ms=delay_ms,
-        )
+        response = ensure_action_ok(client.action("collect_rewards_and_proceed"), "collect_rewards_and_proceed")
+        current = response["data"].get("state") or current
+
+        if current.get("screen") != "REWARD" and current.get("reward") is None:
+            break
 
     return current
 

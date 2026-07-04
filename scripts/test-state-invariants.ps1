@@ -238,10 +238,11 @@ else {
 }
 
 if ($null -ne $state.reward) {
-    Add-MissingActionFailure -Failures $failures -ActionSet $actionSet -ActionName "collect_rewards_and_proceed" -Reason "reward payload is present"
     Add-ForbiddenActionFailure -Failures $failures -ActionSet $actionSet -ActionName "proceed" -Reason "reward flows should use reward-specific actions instead of proceed"
 
     if ($state.reward.pending_card_choice) {
+        Add-ForbiddenActionFailure -Failures $failures -ActionSet $actionSet -ActionName "collect_rewards_and_proceed" -Reason "card reward choices must be resolved explicitly"
+
         if (@($state.reward.card_options).Count -gt 0) {
             Add-MissingActionFailure -Failures $failures -ActionSet $actionSet -ActionName "choose_reward_card" -Reason "reward.card_options[] is populated"
         }
@@ -251,6 +252,12 @@ if ($null -ne $state.reward) {
         }
     }
     else {
+        Add-MissingActionFailure -Failures $failures -ActionSet $actionSet -ActionName "collect_rewards_and_proceed" -Reason "reward payload is present"
+
+        if ($state.reward.can_proceed) {
+            Add-MissingActionFailure -Failures $failures -ActionSet $actionSet -ActionName "skip_rewards_and_proceed" -Reason "reward.can_proceed=true"
+        }
+
         if (@($state.reward.rewards | Where-Object { $_.claimable }).Count -gt 0) {
             Add-MissingActionFailure -Failures $failures -ActionSet $actionSet -ActionName "claim_reward" -Reason "reward.rewards[] still contains claimable items"
         }

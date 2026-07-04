@@ -66,6 +66,7 @@ internal static class GameActionService
             "confirm_timeline_overlay" => ExecuteConfirmTimelineOverlayAsync(),
             "choose_map_node" => ExecuteChooseMapNodeAsync(request),
             "collect_rewards_and_proceed" => ExecuteCollectRewardsAndProceedAsync(),
+            "skip_rewards_and_proceed" => ExecuteSkipRewardsAndProceedAsync(),
             "claim_reward" => ExecuteClaimRewardAsync(request),
             "choose_reward_card" => ExecuteChooseRewardCardAsync(request),
             "skip_reward_cards" => ExecuteSkipRewardCardsAsync(),
@@ -935,6 +936,41 @@ internal static class GameActionService
         };
     }
 
+    private static async Task<ActionResponsePayload> ExecuteSkipRewardsAndProceedAsync()
+    {
+        var currentScreen = ActiveScreenContext.Instance.GetCurrentScreen();
+        var screen = GameStateService.ResolveScreen(currentScreen);
+
+        if (currentScreen is not NRewardsScreen rewardsScreen ||
+            !GameStateService.CanSkipRewardsAndProceed(currentScreen))
+        {
+            throw new ApiException(409, "invalid_action", "Action is not available in the current state.", new
+            {
+                action = "skip_rewards_and_proceed",
+                screen
+            });
+        }
+
+        var proceedButton = GameStateService.GetRewardProceedButton(rewardsScreen)
+            ?? throw new ApiException(503, "state_unavailable", "Reward proceed button is unavailable.", new
+            {
+                action = "skip_rewards_and_proceed",
+                screen
+            }, retryable: true);
+
+        proceedButton.ForceClick();
+        var stable = await WaitForRewardFlowExitAsync(rewardsScreen, DateTime.UtcNow + TimeSpan.FromSeconds(10));
+
+        return new ActionResponsePayload
+        {
+            action = "skip_rewards_and_proceed",
+            status = stable ? "completed" : "pending",
+            stable = stable,
+            message = stable ? "Action completed." : "Reward flow is still transitioning.",
+            state = GameStateService.BuildStatePayload()
+        };
+    }
+
     private static async Task<ActionResponsePayload> ExecuteClaimRewardAsync(ActionRequest request)
     {
         var currentScreen = ActiveScreenContext.Instance.GetCurrentScreen();
@@ -970,7 +1006,7 @@ internal static class GameActionService
         }
 
         var selectedReward = rewardButtons[request.option_index.Value];
-        if (!selectedReward.IsEnabled)
+        if (!GameStateService.IsRewardButtonClaimable(selectedReward))
         {
             throw new ApiException(409, "invalid_action", "The selected reward is not claimable in the current state.", new
             {
@@ -1316,14 +1352,9 @@ internal static class GameActionService
         {
             var currentScreen = ActiveScreenContext.Instance.GetCurrentScreen();
 
-            if (currentScreen is NCardRewardSelectionScreen cardRewardScreen)
+            if (currentScreen is NCardRewardSelectionScreen)
             {
-                if (!await TryResolveCardRewardAsync(cardRewardScreen, deadline))
-                {
-                    return false;
-                }
-
-                continue;
+                return false;
             }
 
             if (currentScreen is not NRewardsScreen rewardsScreen)
@@ -1356,13 +1387,11 @@ internal static class GameActionService
         HashSet<ulong> attemptedRewardButtons,
         out NRewardButton? rewardButton)
     {
-        var hasPotionSlots = LocalContext.GetMe(RunManager.Instance.DebugOnlyGetState())?.HasOpenPotionSlots ?? false;
         rewardButton = GameStateService
             .GetRewardButtons(rewardsScreen)
             .FirstOrDefault(button =>
-                button.IsEnabled &&
                 !attemptedRewardButtons.Contains(button.GetInstanceId()) &&
-                (button.Reward is not PotionReward || hasPotionSlots));
+                GameStateService.IsRewardButtonClaimable(button));
 
         return rewardButton != null;
     }

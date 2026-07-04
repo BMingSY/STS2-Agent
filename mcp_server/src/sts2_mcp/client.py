@@ -388,6 +388,15 @@ class Sts2Client:
             },
         )
 
+    def skip_rewards_and_proceed(self) -> dict[str, Any]:
+        return self.execute_action(
+            "skip_rewards_and_proceed",
+            client_context={
+                "source": "mcp",
+                "tool_name": "skip_rewards_and_proceed",
+            },
+        )
+
     def claim_reward(self, option_index: int) -> dict[str, Any]:
         return self.execute_action(
             "claim_reward",

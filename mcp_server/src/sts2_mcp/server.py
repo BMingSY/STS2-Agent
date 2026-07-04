@@ -124,6 +124,7 @@ _LEGACY_ACTION_TOOLS: tuple[ActionToolSpec, ...] = (
     ActionToolSpec("play_card", "card_target", "Play a card from the current hand."),
     ActionToolSpec("choose_map_node", "option_index", "Travel to a map node."),
     ActionToolSpec("collect_rewards_and_proceed", "no_args", "Auto-collect rewards and advance."),
+    ActionToolSpec("skip_rewards_and_proceed", "no_args", "Skip remaining reward items and advance."),
     ActionToolSpec("claim_reward", "option_index", "Claim a single reward item."),
     ActionToolSpec("choose_reward_card", "option_index", "Pick a card from a reward screen."),
     ActionToolSpec("skip_reward_cards", "no_args", "Skip the current card reward."),

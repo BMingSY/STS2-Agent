@@ -51,8 +51,9 @@ namespace STS2AIAgent.Game;
 
 internal static class GameStateService
 {
-    private const int StateVersion = 6;
+    private const int StateVersion = 8;
     private const int AgentViewVersion = 1;
+    private const int MaxCombatPileStacks = 120;
 
     public static GameStatePayload BuildStatePayload()
     {
@@ -308,6 +309,16 @@ internal static class GameStateService
             descriptors.Add(new ActionDescriptor
             {
                 name = "collect_rewards_and_proceed",
+                requires_target = false,
+                requires_index = false
+            });
+        }
+
+        if (CanSkipRewardsAndProceed(currentScreen))
+        {
+            descriptors.Add(new ActionDescriptor
+            {
+                name = "skip_rewards_and_proceed",
                 requires_target = false,
                 requires_index = false
             });
@@ -663,12 +674,33 @@ internal static class GameStateService
 
     public static bool CanCollectRewardsAndProceed(IScreenContext? currentScreen)
     {
-        return currentScreen is NRewardsScreen || currentScreen is NCardRewardSelectionScreen;
+        return currentScreen is NRewardsScreen;
+    }
+
+    public static bool CanSkipRewardsAndProceed(IScreenContext? currentScreen)
+    {
+        return currentScreen is NRewardsScreen &&
+            IsProceedButtonUsable(GetRewardProceedButton(currentScreen));
     }
 
     public static bool CanClaimReward(IScreenContext? currentScreen)
     {
-        return GetRewardButtons(currentScreen).Any(button => button.IsEnabled);
+        return GetRewardButtons(currentScreen).Any(IsRewardButtonClaimable);
+    }
+
+    public static bool IsRewardButtonClaimable(NRewardButton button)
+    {
+        if (!button.IsEnabled)
+        {
+            return false;
+        }
+
+        if (button.Reward is PotionReward)
+        {
+            return LocalContext.GetMe(RunManager.Instance.DebugOnlyGetState())?.HasOpenPotionSlots == true;
+        }
+
+        return true;
     }
 
     public static bool CanChooseRewardCard(IScreenContext? currentScreen)
@@ -1677,6 +1709,11 @@ internal static class GameStateService
             names.Add("collect_rewards_and_proceed");
         }
 
+        if (CanSkipRewardsAndProceed(currentScreen))
+        {
+            names.Add("skip_rewards_and_proceed");
+        }
+
         if (CanClaimReward(currentScreen))
         {
             names.Add("claim_reward");
@@ -1860,10 +1897,17 @@ internal static class GameStateService
         return new CombatPayload
         {
             player = playerPayload,
+            player_turn_number = GetReflectedNullableIntProperty(me.PlayerCombatState, "TurnNumber") ?? 0,
+            player_turn_phase = GetReflectedStringProperty(me.PlayerCombatState, "Phase"),
+            cards_played_this_turn = GetReflectedNullableIntProperty(me.PlayerCombatState, "CardsPlayedThisTurn") ?? 0,
+            attacks_played_this_turn = GetReflectedNullableIntProperty(me.PlayerCombatState, "AttacksPlayedThisTurn") ?? 0,
+            skills_played_this_turn = GetReflectedNullableIntProperty(me.PlayerCombatState, "SkillsPlayedThisTurn") ?? 0,
+            powers_played_this_turn = GetReflectedNullableIntProperty(me.PlayerCombatState, "PowersPlayedThisTurn") ?? 0,
             players = GetOrderedCombatPlayers(combatState)
                 .Select(player => BuildCombatPlayerSummaryPayload(player, combatState, connectedPlayerIds, me.NetId))
                 .ToArray(),
             hand = hand.Select((card, index) => BuildHandCardPayload(combatState, card, index)).ToArray(),
+            piles = BuildCombatPilesPayload(me.PlayerCombatState),
             enemies = enemyPayloads,
             incoming_damage = incomingDamage,
             unblocked_damage = unblockedDamage,
@@ -1908,6 +1952,170 @@ internal static class GameStateService
                 description = "Ending the turn leaves enemy intent damage at or above current HP after block."
             }
         };
+    }
+
+    private static CombatPilesPayload BuildCombatPilesPayload(object? playerCombatState)
+    {
+        return new CombatPilesPayload
+        {
+            draw = BuildCombatPilePayload(
+                "draw",
+                ReadCombatPileCards(playerCombatState, "DrawPile", "DrawDeck")),
+            discard = BuildCombatPilePayload(
+                "discard",
+                ReadCombatPileCards(playerCombatState, "DiscardPile")),
+            exhaust = BuildCombatPilePayload(
+                "exhaust",
+                ReadCombatPileCards(playerCombatState, "ExhaustPile"))
+        };
+    }
+
+    private static CombatPilePayload BuildCombatPilePayload(string pileName, IEnumerable<CardModel> cards)
+    {
+        var descriptors = cards
+            .Select(BuildCombatPileCardDescriptor)
+            .ToArray();
+        var allStacks = descriptors
+            .GroupBy(descriptor => descriptor.GroupKey, StringComparer.Ordinal)
+            .Select(group =>
+            {
+                var first = group.First();
+                var count = group.Count();
+                return new CombatPileStackPayload
+                {
+                    card_id = first.card_id,
+                    name = first.name,
+                    upgraded = first.upgraded,
+                    card_type = first.card_type,
+                    rarity = first.rarity,
+                    costs_x = first.costs_x,
+                    star_costs_x = first.star_costs_x,
+                    energy_cost = first.energy_cost,
+                    star_cost = first.star_cost,
+                    rules_text = first.rules_text,
+                    keywords = first.keywords,
+                    mods = first.mods,
+                    count = count,
+                    non_attack = first.non_attack,
+                    block_card = first.block_card,
+                    defensive_out = first.defensive_out,
+                    line = FormatCardLine(
+                        first.name,
+                        first.upgraded,
+                        count,
+                        first.energy_cost,
+                        first.star_cost,
+                        first.costs_x,
+                        first.star_costs_x,
+                        first.rules_text)
+                };
+            })
+            .OrderByDescending(stack => stack.count)
+            .ThenBy(stack => stack.name, StringComparer.Ordinal)
+            .ThenBy(stack => stack.upgraded)
+            .ThenBy(stack => stack.energy_cost)
+            .ThenBy(stack => stack.star_cost)
+            .ToArray();
+        var stacks = allStacks.Take(MaxCombatPileStacks).ToArray();
+        var countsByType = descriptors
+            .GroupBy(descriptor => string.IsNullOrWhiteSpace(descriptor.card_type) ? "Unknown" : descriptor.card_type, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(group => group.Key, group => group.Count(), StringComparer.OrdinalIgnoreCase);
+
+        return new CombatPilePayload
+        {
+            pile = pileName,
+            order = "hidden",
+            count = descriptors.Length,
+            stack_count = allStacks.Length,
+            shown_stack_count = stacks.Length,
+            truncated = allStacks.Length > stacks.Length,
+            omitted_stack_count = Math.Max(0, allStacks.Length - stacks.Length),
+            counts_by_type = countsByType,
+            attack_count = descriptors.Count(descriptor => IsCardType(descriptor.card_type, "Attack")),
+            skill_count = descriptors.Count(descriptor => IsCardType(descriptor.card_type, "Skill")),
+            power_count = descriptors.Count(descriptor => IsCardType(descriptor.card_type, "Power")),
+            status_count = descriptors.Count(descriptor => IsCardType(descriptor.card_type, "Status")),
+            curse_count = descriptors.Count(descriptor => IsCardType(descriptor.card_type, "Curse")),
+            non_attack_count = descriptors.Count(descriptor => descriptor.non_attack),
+            block_card_count = descriptors.Count(descriptor => descriptor.block_card),
+            defensive_out_count = descriptors.Count(descriptor => descriptor.defensive_out),
+            non_attack_defensive_out_count = descriptors.Count(descriptor => descriptor.non_attack && descriptor.defensive_out),
+            skill_defensive_out_count = descriptors.Count(descriptor => IsCardType(descriptor.card_type, "Skill") && descriptor.defensive_out),
+            stacks = stacks
+        };
+    }
+
+    private static CombatPileCardDescriptor BuildCombatPileCardDescriptor(CardModel card)
+    {
+        var rulesText = GetCardRulesText(card);
+        var mods = GetCardModifierTags(card);
+        var keywords = GetGlossaryMatches(rulesText, mods);
+        var cardType = card.Type.ToString();
+        var blockCard = IsBlockCard(card, rulesText, keywords, mods);
+        var defensiveOut = blockCard || IsDefensiveUtilityCard(rulesText, keywords, mods);
+
+        return new CombatPileCardDescriptor(
+            card.Id.Entry,
+            card.Title,
+            card.IsUpgraded,
+            cardType,
+            card.Rarity.ToString(),
+            card.EnergyCost.CostsX,
+            card.HasStarCostX,
+            card.EnergyCost.GetWithModifiers(CostModifiers.All),
+            Math.Max(0, card.GetStarCostWithModifiers()),
+            rulesText,
+            keywords,
+            mods,
+            !IsCardType(cardType, "Attack"),
+            blockCard,
+            defensiveOut);
+    }
+
+    private static bool IsCardType(string? cardType, string expected)
+    {
+        return string.Equals(cardType, expected, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsBlockCard(CardModel card, string rulesText, string[] keywords, string[] mods)
+    {
+        if (SafeReadBool(() => card.GainsBlock))
+        {
+            return true;
+        }
+
+        return ContainsAnyCardTerm(rulesText, keywords, mods, "Block", "格挡", "护甲");
+    }
+
+    private static bool IsDefensiveUtilityCard(string rulesText, string[] keywords, string[] mods)
+    {
+        return ContainsAnyCardTerm(
+            rulesText,
+            keywords,
+            mods,
+            "Weak",
+            "虚弱",
+            "Heal",
+            "healing",
+            "恢复",
+            "回复",
+            "生命",
+            "HP",
+            "Max HP",
+            "Plated Armor",
+            "金属化",
+            "Barricade",
+            "壁垒",
+            "Intangible",
+            "无实体");
+    }
+
+    private static bool ContainsAnyCardTerm(string text, string[] keywords, string[] mods, params string[] terms)
+    {
+        return terms.Any(term =>
+            (!string.IsNullOrWhiteSpace(text) && text.Contains(term, StringComparison.OrdinalIgnoreCase)) ||
+            keywords.Any(keyword => keyword.Contains(term, StringComparison.OrdinalIgnoreCase)) ||
+            mods.Any(mod => mod.Contains(term, StringComparison.OrdinalIgnoreCase)));
     }
 
     private static RunPayload? BuildRunPayload(IScreenContext? currentScreen, CombatState? combatState, RunState? runState)
@@ -3412,12 +3620,11 @@ internal static class GameStateService
         if (currentScreen is NRewardsScreen)
         {
             var rewardButtons = GetRewardButtons(currentScreen);
-            var proceedButton = GetRewardProceedButton(currentScreen);
 
             return new RewardPayload
             {
                 pending_card_choice = false,
-                can_proceed = proceedButton?.IsEnabled ?? false,
+                can_proceed = CanSkipRewardsAndProceed(currentScreen),
                 rewards = rewardButtons.Select((button, index) => BuildRewardOptionPayload(button, index)).ToArray(),
                 card_options = Array.Empty<RewardCardOptionPayload>()
             };
@@ -3812,7 +4019,7 @@ internal static class GameStateService
             index = index,
             reward_type = GetRewardTypeName(reward),
             description = reward?.Description.GetFormattedText() ?? string.Empty,
-            claimable = button.IsEnabled
+            claimable = IsRewardButtonClaimable(button)
         };
     }
 
@@ -4841,9 +5048,23 @@ internal sealed class CombatPayload
 {
     public CombatPlayerPayload player { get; init; } = new();
 
+    public int player_turn_number { get; init; }
+
+    public string? player_turn_phase { get; init; }
+
+    public int cards_played_this_turn { get; init; }
+
+    public int attacks_played_this_turn { get; init; }
+
+    public int skills_played_this_turn { get; init; }
+
+    public int powers_played_this_turn { get; init; }
+
     public CombatPlayerSummaryPayload[] players { get; init; } = Array.Empty<CombatPlayerSummaryPayload>();
 
     public CombatHandCardPayload[] hand { get; init; } = Array.Empty<CombatHandCardPayload>();
+
+    public CombatPilesPayload piles { get; init; } = new();
 
     public CombatEnemyPayload[] enemies { get; init; } = Array.Empty<CombatEnemyPayload>();
 
@@ -4854,6 +5075,93 @@ internal sealed class CombatPayload
     public bool end_turn_will_kill_player { get; init; }
 
     public CombatLethalRiskPayload[] lethal_risks { get; init; } = Array.Empty<CombatLethalRiskPayload>();
+}
+
+internal sealed class CombatPilesPayload
+{
+    public CombatPilePayload draw { get; init; } = new();
+
+    public CombatPilePayload discard { get; init; } = new();
+
+    public CombatPilePayload exhaust { get; init; } = new();
+}
+
+internal sealed class CombatPilePayload
+{
+    public string pile { get; init; } = string.Empty;
+
+    public string order { get; init; } = "hidden";
+
+    public int count { get; init; }
+
+    public int stack_count { get; init; }
+
+    public int shown_stack_count { get; init; }
+
+    public bool truncated { get; init; }
+
+    public int omitted_stack_count { get; init; }
+
+    public Dictionary<string, int> counts_by_type { get; init; } = new(StringComparer.OrdinalIgnoreCase);
+
+    public int attack_count { get; init; }
+
+    public int skill_count { get; init; }
+
+    public int power_count { get; init; }
+
+    public int status_count { get; init; }
+
+    public int curse_count { get; init; }
+
+    public int non_attack_count { get; init; }
+
+    public int block_card_count { get; init; }
+
+    public int defensive_out_count { get; init; }
+
+    public int non_attack_defensive_out_count { get; init; }
+
+    public int skill_defensive_out_count { get; init; }
+
+    public CombatPileStackPayload[] stacks { get; init; } = Array.Empty<CombatPileStackPayload>();
+}
+
+internal sealed class CombatPileStackPayload
+{
+    public string card_id { get; init; } = string.Empty;
+
+    public string name { get; init; } = string.Empty;
+
+    public bool upgraded { get; init; }
+
+    public string card_type { get; init; } = string.Empty;
+
+    public string rarity { get; init; } = string.Empty;
+
+    public bool costs_x { get; init; }
+
+    public bool star_costs_x { get; init; }
+
+    public int energy_cost { get; init; }
+
+    public int star_cost { get; init; }
+
+    public string rules_text { get; init; } = string.Empty;
+
+    public string[] keywords { get; init; } = Array.Empty<string>();
+
+    public string[] mods { get; init; } = Array.Empty<string>();
+
+    public int count { get; init; }
+
+    public bool non_attack { get; init; }
+
+    public bool block_card { get; init; }
+
+    public bool defensive_out { get; init; }
+
+    public string line { get; init; } = string.Empty;
 }
 
 internal sealed class CombatLethalRiskPayload
@@ -5717,6 +6025,40 @@ internal readonly record struct AgentCardDescriptor(
             costs_x ? "1" : "0",
             star_costs_x ? "1" : "0",
             rules_text,
+            string.Join("\u001e", mods));
+}
+
+internal readonly record struct CombatPileCardDescriptor(
+    string card_id,
+    string name,
+    bool upgraded,
+    string card_type,
+    string rarity,
+    bool costs_x,
+    bool star_costs_x,
+    int energy_cost,
+    int star_cost,
+    string rules_text,
+    string[] keywords,
+    string[] mods,
+    bool non_attack,
+    bool block_card,
+    bool defensive_out)
+{
+    public string GroupKey =>
+        string.Join(
+            "\u001f",
+            card_id,
+            name,
+            upgraded ? "1" : "0",
+            card_type,
+            rarity,
+            energy_cost.ToString(),
+            star_cost.ToString(),
+            costs_x ? "1" : "0",
+            star_costs_x ? "1" : "0",
+            rules_text,
+            string.Join("\u001e", keywords),
             string.Join("\u001e", mods));
 }
 

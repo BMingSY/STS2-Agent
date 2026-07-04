@@ -322,6 +322,7 @@ Decision windows should be easy to paste into run logs. Include stable summary f
 - floor/screen/phase
 - HP/block/energy/stars
 - enemies and incoming damage
+- combat pile summaries: draw/discard/exhaust counts, type counts, non-attack/defensive outs, and compact stacks; default ai-safe payloads must not expose draw order or the exact next card
 - choices considered
 - selected action id and label
 - result status

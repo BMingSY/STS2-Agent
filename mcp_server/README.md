@@ -78,6 +78,7 @@
 - `choose_reward_card`
 - `skip_reward_cards`
 - `collect_rewards_and_proceed`
+- `skip_rewards_and_proceed`
 - `select_deck_card`
 
 Modal：
@@ -142,7 +143,7 @@ print(evt)
 
 高层动作优先级：
 
-- 奖励房间优先 `collect_rewards_and_proceed`
+- 奖励房间手动领取 `claim_reward`，卡牌用 `choose_reward_card` / `skip_reward_cards`，需要放弃剩余奖励时用 `skip_rewards_and_proceed`
 - 休息点优先 `choose_rest_option`
 - 商店先 `open_shop_inventory`，离开内层库存先 `close_shop_inventory`
 - 宝箱必须 `open_chest -> choose_treasure_relic -> proceed`
