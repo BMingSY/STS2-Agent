@@ -43,8 +43,21 @@ internal static class Router
                         service = ServiceName,
                         mod_version = ModVersion,
                         protocol_version = ProtocolVersion,
+                        v2_protocol_version = DecisionWindowService.ProtocolVersion,
                         game_version = ReleaseInfoManager.Instance.ReleaseInfo?.Version ?? "unknown",
-                        status = "ready"
+                        status = "ready",
+                        capabilities = new
+                        {
+                            decision_v2 = true,
+                            decision_profiles = new[] { "ai_safe", "debug", "full" },
+                            endpoints = new[]
+                            {
+                                "/v2/decision/current",
+                                "/v2/decision/wait",
+                                "/v2/decision/act",
+                                "/v2/data/lookup"
+                            }
+                        }
                     }
                 });
                 statusCode = 200;
@@ -83,6 +96,79 @@ internal static class Router
                 request.Url?.AbsolutePath == "/events/stream")
             {
                 statusCode = await HandleEventStreamAsync(response, cancellationToken);
+                return;
+            }
+
+            if (request.HttpMethod.Equals("GET", StringComparison.OrdinalIgnoreCase) &&
+                request.Url?.AbsolutePath == "/v2/decision/current")
+            {
+                var options = new DecisionRequestOptions
+                {
+                    profile = request.QueryString["profile"],
+                    include_raw_state = ParseBool(request.QueryString["include_raw_state"]),
+                    include_relevant_game_data = ParseBool(request.QueryString["include_relevant_game_data"])
+                };
+                var payload = await GameThread.InvokeAsync(() => DecisionWindowService.GetCurrent(options));
+                await WriteJsonAsync(response, 200, new
+                {
+                    ok = true,
+                    request_id = requestId,
+                    data = payload
+                });
+                statusCode = 200;
+                return;
+            }
+
+            if (request.HttpMethod.Equals("POST", StringComparison.OrdinalIgnoreCase) &&
+                request.Url?.AbsolutePath == "/v2/decision/wait")
+            {
+                var waitRequest = await JsonHelper.DeserializeAsync<DecisionWaitRequest>(request.InputStream, cancellationToken)
+                    ?? new DecisionWaitRequest();
+                var payload = await WaitForDecisionAsync(waitRequest, cancellationToken);
+                await WriteJsonAsync(response, 200, new
+                {
+                    ok = true,
+                    request_id = requestId,
+                    data = payload
+                });
+                statusCode = 200;
+                return;
+            }
+
+            if (request.HttpMethod.Equals("POST", StringComparison.OrdinalIgnoreCase) &&
+                request.Url?.AbsolutePath == "/v2/decision/act")
+            {
+                var actRequest = await JsonHelper.DeserializeAsync<DecisionActRequest>(request.InputStream, cancellationToken);
+                if (actRequest == null)
+                {
+                    throw new ApiException(400, "invalid_request", "Request body is required.");
+                }
+
+                var actionResponse = await GameThread.InvokeAsync(() => DecisionWindowService.ActAsync(actRequest));
+                actionResponse = await FillMissingNextDecisionAsync(actionResponse, cancellationToken);
+                await WriteJsonAsync(response, 200, new
+                {
+                    ok = true,
+                    request_id = requestId,
+                    data = actionResponse
+                });
+                statusCode = 200;
+                return;
+            }
+
+            if (request.HttpMethod.Equals("POST", StringComparison.OrdinalIgnoreCase) &&
+                request.Url?.AbsolutePath == "/v2/data/lookup")
+            {
+                var lookupRequest = await JsonHelper.DeserializeAsync<GameDataLookupRequest>(request.InputStream, cancellationToken)
+                    ?? new GameDataLookupRequest();
+                var payload = await GameThread.InvokeAsync(() => DecisionWindowService.LookupGameData(lookupRequest));
+                await WriteJsonAsync(response, 200, new
+                {
+                    ok = true,
+                    request_id = requestId,
+                    data = payload
+                });
+                statusCode = 200;
                 return;
             }
 
@@ -148,6 +234,106 @@ internal static class Router
                 retryable
             }
         });
+    }
+
+    private static bool ParseBool(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            return false;
+        }
+
+        var trimmed = value.Trim();
+        return trimmed.Equals("true", StringComparison.OrdinalIgnoreCase) || trimmed == "1";
+    }
+
+    private static async Task<DecisionActResponsePayload> FillMissingNextDecisionAsync(
+        DecisionActResponsePayload actionResponse,
+        CancellationToken cancellationToken)
+    {
+        if (!actionResponse.stable || actionResponse.next_decision != null)
+        {
+            return actionResponse;
+        }
+
+        try
+        {
+            var latest = await WaitForDecisionAsync(new DecisionWaitRequest
+            {
+                timeout_ms = 1_500,
+                profile = "ai_safe",
+                include_raw_state = false,
+                include_relevant_game_data = false,
+                after_decision_id = actionResponse.previous_decision_id
+            }, cancellationToken);
+
+            if (!latest.available || latest.decision == null)
+            {
+                return actionResponse;
+            }
+
+            return new DecisionActResponsePayload
+            {
+                action_id = actionResponse.action_id,
+                kind = actionResponse.kind,
+                status = actionResponse.status,
+                stable = actionResponse.stable,
+                message = actionResponse.message,
+                previous_decision_id = actionResponse.previous_decision_id,
+                next_decision = latest.decision
+            };
+        }
+        catch (ApiException ex) when (ex.Retryable)
+        {
+            return actionResponse;
+        }
+    }
+
+    private static async Task<DecisionCurrentPayload> WaitForDecisionAsync(
+        DecisionWaitRequest waitRequest,
+        CancellationToken cancellationToken)
+    {
+        var timeoutMs = Math.Clamp(waitRequest.timeout_ms ?? 20_000, 100, 120_000);
+        var deadline = DateTime.UtcNow + TimeSpan.FromMilliseconds(timeoutMs);
+        DecisionCurrentPayload? latest = null;
+
+        while (DateTime.UtcNow <= deadline)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            latest = await GameThread.InvokeAsync(() => DecisionWindowService.GetCurrent(new DecisionRequestOptions
+            {
+                profile = waitRequest.profile,
+                include_raw_state = waitRequest.include_raw_state,
+                include_relevant_game_data = waitRequest.include_relevant_game_data
+            }));
+
+            if (latest.available &&
+                latest.decision != null &&
+                !string.Equals(latest.decision.decision_id, waitRequest.after_decision_id, StringComparison.Ordinal))
+            {
+                return latest;
+            }
+
+            await Task.Delay(TimeSpan.FromMilliseconds(50), cancellationToken);
+        }
+
+        var reason = latest?.reason == "state_unstable"
+            ? "state_unstable"
+            : "decision_unavailable";
+        var statusCode = reason == "state_unstable" ? 503 : 409;
+        throw new ApiException(
+            statusCode,
+            reason,
+            reason == "state_unstable"
+                ? "Game is in a transition and should be waited on."
+                : "No stable decision is currently available.",
+            new
+            {
+                screen = latest?.screen,
+                last_transition = latest?.last_transition
+            },
+            retryable: true);
     }
 
     private static async Task WriteJsonAsync(HttpListenerResponse response, int statusCode, object payload)

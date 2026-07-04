@@ -5,8 +5,8 @@ param(
     [ValidateSet("streamable-http", "http", "sse")]
     [string]$Transport = "streamable-http",
     [string]$Path = "/mcp",
-    [ValidateSet("guided", "full", "legacy")]
-    [string]$ToolProfile = "guided",
+    [ValidateSet("ai_safe_v2", "guided", "full", "legacy")]
+    [string]$ToolProfile = "ai_safe_v2",
     [string]$ApiBaseUrl = "http://127.0.0.1:8080",
     [string]$BearerToken = $env:STS2_NETWORK_BEARER_TOKEN,
     [switch]$StatelessHttp,

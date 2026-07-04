@@ -54,12 +54,12 @@ async def list_tool_names(server):
 async def main():
     os.environ.pop("STS2_ENABLE_DEBUG_ACTIONS", None)
 
-    guided = await list_tool_names(create_server())
+    guided = await list_tool_names(create_server(tool_profile="guided"))
     layered = await list_tool_names(create_server(tool_profile="layered"))
     full = await list_tool_names(create_server(tool_profile="full"))
 
     os.environ["STS2_ENABLE_DEBUG_ACTIONS"] = "1"
-    guided_debug = await list_tool_names(create_server())
+    guided_debug = await list_tool_names(create_server(tool_profile="guided"))
 
     failures = []
 

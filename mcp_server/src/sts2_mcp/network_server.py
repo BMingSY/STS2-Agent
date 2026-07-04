@@ -24,7 +24,7 @@ class NetworkServerConfig:
     port: int = 8765
     transport: str = "streamable-http"
     path: str = "/mcp"
-    tool_profile: str = "guided"
+    tool_profile: str = "ai_safe_v2"
     api_base_url: str = "http://127.0.0.1:8080"
     bearer_token: str = ""
     log_level: str = "info"
@@ -178,7 +178,7 @@ def parse_args(argv: list[str] | None = None) -> NetworkServerConfig:
     )
     parser.add_argument(
         "--tool-profile",
-        default=os.getenv("STS2_MCP_TOOL_PROFILE", "guided"),
+        default=os.getenv("STS2_MCP_TOOL_PROFILE", "ai_safe_v2"),
     )
     parser.add_argument(
         "--api-base-url",

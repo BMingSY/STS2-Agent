@@ -18,7 +18,7 @@ powershell -ExecutionPolicy Bypass -File "<repo-root>/scripts/serve-sts2-network
   -BindHost "0.0.0.0" `
   -Port 8765 `
   -Transport "streamable-http" `
-  -ToolProfile "guided" `
+  -ToolProfile "ai_safe_v2" `
   -BearerToken "replace-with-a-long-random-token"
 ```
 
@@ -34,7 +34,7 @@ You can also run the server directly:
 ```powershell
 cd "<repo-root>/mcp_server"
 $env:PYTHONPATH = "<repo-root>/mcp_server/src"
-python -m sts2_mcp.network_server --host 0.0.0.0 --port 8765 --transport streamable-http --path /mcp --tool-profile guided --bearer-token "replace-with-a-long-random-token"
+python -m sts2_mcp.network_server --host 0.0.0.0 --port 8765 --transport streamable-http --path /mcp --tool-profile ai_safe_v2 --bearer-token "replace-with-a-long-random-token"
 ```
 
 ## Health Check

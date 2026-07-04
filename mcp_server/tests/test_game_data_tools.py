@@ -31,7 +31,7 @@ class DummyClient:
 class GameDataToolsTests(unittest.TestCase):
     def test_get_game_data_item_returns_none_for_empty_item_id(self) -> None:
         client = DummyClient()
-        server = create_server(client=client)
+        server = create_server(client=client, tool_profile="guided")
         tool = asyncio.run(server.get_tool("get_game_data_item"))
 
         result = tool.fn(collection="cards", item_id="")
@@ -40,7 +40,7 @@ class GameDataToolsTests(unittest.TestCase):
 
     def test_get_game_data_item_supports_case_insensitive_lookup(self) -> None:
         client = DummyClient()
-        server = create_server(client=client)
+        server = create_server(client=client, tool_profile="guided")
         tool = asyncio.run(server.get_tool("get_game_data_item"))
         abrasive = {"id": "ABRASIVE", "name": "Abrasive"}
 
@@ -51,7 +51,7 @@ class GameDataToolsTests(unittest.TestCase):
 
     def test_get_game_data_items_returns_batch_result(self) -> None:
         client = DummyClient()
-        server = create_server(client=client)
+        server = create_server(client=client, tool_profile="guided")
         tool = asyncio.run(server.get_tool("get_game_data_items"))
         abrasive = {"id": "ABRASIVE", "name": "Abrasive"}
         jolt = {"id": "JOLT", "name": "Jolt"}
@@ -65,7 +65,7 @@ class GameDataToolsTests(unittest.TestCase):
 
     def test_get_game_data_items_returns_empty_when_item_ids_is_empty(self) -> None:
         client = DummyClient()
-        server = create_server(client=client)
+        server = create_server(client=client, tool_profile="guided")
         tool = asyncio.run(server.get_tool("get_game_data_items"))
 
         result = tool.fn(collection="cards", item_ids="")
@@ -74,7 +74,7 @@ class GameDataToolsTests(unittest.TestCase):
 
     def test_get_game_data_items_returns_structured_error_for_unknown_collection(self) -> None:
         client = DummyClient()
-        server = create_server(client=client)
+        server = create_server(client=client, tool_profile="guided")
         tool = asyncio.run(server.get_tool("get_game_data_items"))
 
         with patch(
@@ -89,7 +89,7 @@ class GameDataToolsTests(unittest.TestCase):
 
     def test_get_relevant_game_data_uses_scene_fields_for_combat(self) -> None:
         client = DummyClient(screen="COMBAT_REWARD")
-        server = create_server(client=client)
+        server = create_server(client=client, tool_profile="guided")
         tool = asyncio.run(server.get_tool("get_relevant_game_data"))
         expected = {"ABRASIVE": {"id": "ABRASIVE"}}
         expected_fields = ",".join(_SCENE_FIELD_SETS["combat"]["cards"])
@@ -109,7 +109,7 @@ class GameDataToolsTests(unittest.TestCase):
 
     def test_get_relevant_game_data_uses_scene_fields_for_shop(self) -> None:
         client = DummyClient(screen="SHOP")
-        server = create_server(client=client)
+        server = create_server(client=client, tool_profile="guided")
         tool = asyncio.run(server.get_tool("get_relevant_game_data"))
         expected = {"JOLT": {"id": "JOLT"}}
         expected_fields = ",".join(_SCENE_FIELD_SETS["shop"]["cards"])
@@ -129,7 +129,7 @@ class GameDataToolsTests(unittest.TestCase):
 
     def test_get_relevant_game_data_uses_scene_fields_for_event(self) -> None:
         client = DummyClient(screen="EVENT_ROOM")
-        server = create_server(client=client)
+        server = create_server(client=client, tool_profile="guided")
         tool = asyncio.run(server.get_tool("get_relevant_game_data"))
         expected = {"MYSTERY": {"id": "MYSTERY"}}
         expected_fields = ",".join(_SCENE_FIELD_SETS["event"]["events"])
@@ -149,7 +149,7 @@ class GameDataToolsTests(unittest.TestCase):
 
     def test_get_relevant_game_data_falls_back_when_scene_has_no_field_set(self) -> None:
         client = DummyClient(screen="MAIN_MENU")
-        server = create_server(client=client)
+        server = create_server(client=client, tool_profile="guided")
         tool = asyncio.run(server.get_tool("get_relevant_game_data"))
         event_item = {"id": "MYSTERY", "name": "Mystery Event"}
 
@@ -162,7 +162,7 @@ class GameDataToolsTests(unittest.TestCase):
 
     def test_get_relevant_game_data_falls_back_when_collection_has_no_scene_field_set(self) -> None:
         client = DummyClient(screen="COMBAT_REWARD")
-        server = create_server(client=client)
+        server = create_server(client=client, tool_profile="guided")
         tool = asyncio.run(server.get_tool("get_relevant_game_data"))
         event_item = {"id": "MYSTERY", "name": "Mystery Event"}
 
@@ -175,7 +175,7 @@ class GameDataToolsTests(unittest.TestCase):
 
     def test_get_relevant_game_data_event_scene_keeps_name_field_from_real_schema(self) -> None:
         client = DummyClient(screen="EVENT_ROOM")
-        server = create_server(client=client)
+        server = create_server(client=client, tool_profile="guided")
         tool = asyncio.run(server.get_tool("get_relevant_game_data"))
         event_item = {
             "id": "MYSTERY",

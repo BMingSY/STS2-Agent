@@ -1366,10 +1366,10 @@ def suite_mcp_tool_profile(_: argparse.Namespace) -> dict[str, Any]:
     previous_env = os.environ.get("STS2_ENABLE_DEBUG_ACTIONS")
     try:
         os.environ.pop("STS2_ENABLE_DEBUG_ACTIONS", None)
-        guided = asyncio.run(_list_tool_names(create_server()))
+        guided = asyncio.run(_list_tool_names(create_server(tool_profile="guided")))
         full = asyncio.run(_list_tool_names(create_server(tool_profile="full")))
         os.environ["STS2_ENABLE_DEBUG_ACTIONS"] = "1"
-        guided_debug = asyncio.run(_list_tool_names(create_server()))
+        guided_debug = asyncio.run(_list_tool_names(create_server(tool_profile="guided")))
     finally:
         if previous_env is None:
             os.environ.pop("STS2_ENABLE_DEBUG_ACTIONS", None)
@@ -1430,7 +1430,7 @@ def suite_debug_console_gating(args: argparse.Namespace) -> dict[str, Any]:
             return {"ok": True}
 
     try:
-        tools = asyncio.run(_list_tool_names(create_server()))
+        tools = asyncio.run(_list_tool_names(create_server(tool_profile="guided")))
         client = CapturingClient()
         client_error: dict[str, Any] | None = None
         try:

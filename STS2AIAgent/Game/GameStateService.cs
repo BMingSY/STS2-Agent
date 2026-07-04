@@ -1501,6 +1501,27 @@ internal static class GameStateService
         };
     }
 
+    public static bool IsCombatPlayPhase()
+    {
+        try
+        {
+            var value = typeof(CombatManager).GetProperty("IsPlayPhase")?.GetValue(CombatManager.Instance);
+            if (value is bool boolValue)
+            {
+                return boolValue;
+            }
+        }
+        catch
+        {
+        }
+
+        var combatState = CombatManager.Instance.DebugOnlyGetState();
+        return combatState?.CurrentSide == CombatSide.Player &&
+            CombatManager.Instance.IsInProgress &&
+            !CombatManager.Instance.IsOverOrEnding &&
+            !CombatManager.Instance.PlayerActionsDisabled;
+    }
+
     public static string? GetUnplayableReasonCode(CardModel card)
     {
         card.CanPlay(out var reason, out _);
@@ -1556,7 +1577,7 @@ internal static class GameStateService
 
         if (!CombatManager.Instance.IsInProgress ||
             CombatManager.Instance.IsOverOrEnding ||
-            !CombatManager.Instance.IsPlayPhase ||
+            !IsCombatPlayPhase() ||
             CombatManager.Instance.PlayerActionsDisabled)
         {
             return false;
@@ -1817,35 +1838,82 @@ internal static class GameStateService
         var orbQueue = me.PlayerCombatState.OrbQueue;
         var orbs = orbQueue.Orbs.ToList();
         var connectedPlayerIds = GetConnectedPlayerIds(combatState.RunState as RunState);
+        var playerPayload = new CombatPlayerPayload
+        {
+            current_hp = me.Creature.CurrentHp,
+            max_hp = me.Creature.MaxHp,
+            block = me.Creature.Block,
+            energy = me.PlayerCombatState.Energy,
+            stars = me.PlayerCombatState.Stars,
+            focus = me.Creature.GetPowerAmount<FocusPower>(),
+            powers = BuildCreaturePowerPayloads(me.Creature),
+            base_orb_slots = me.BaseOrbSlotCount,
+            orb_capacity = orbQueue.Capacity,
+            empty_orb_slots = Math.Max(0, orbQueue.Capacity - orbs.Count),
+            orbs = orbs.Select((orb, index) => BuildCombatOrbPayload(orb, index)).ToArray()
+        };
+        var enemyPayloads = enemies.Select((enemy, index) => BuildEnemyPayload(enemy, index)).ToArray();
+        var incomingDamage = EstimateIncomingDamage(enemyPayloads);
+        var unblockedDamage = Math.Max(0, incomingDamage - playerPayload.block);
+        var endTurnWillKillPlayer = incomingDamage > 0 && unblockedDamage >= playerPayload.current_hp;
 
         return new CombatPayload
         {
-            player = new CombatPlayerPayload
-            {
-                current_hp = me.Creature.CurrentHp,
-                max_hp = me.Creature.MaxHp,
-                block = me.Creature.Block,
-                energy = me.PlayerCombatState.Energy,
-                stars = me.PlayerCombatState.Stars,
-                focus = me.Creature.GetPowerAmount<FocusPower>(),
-                powers = BuildCreaturePowerPayloads(me.Creature),
-                base_orb_slots = me.BaseOrbSlotCount,
-                orb_capacity = orbQueue.Capacity,
-                empty_orb_slots = Math.Max(0, orbQueue.Capacity - orbs.Count),
-                orbs = orbs.Select((orb, index) => BuildCombatOrbPayload(orb, index)).ToArray()
-            },
+            player = playerPayload,
             players = GetOrderedCombatPlayers(combatState)
                 .Select(player => BuildCombatPlayerSummaryPayload(player, combatState, connectedPlayerIds, me.NetId))
                 .ToArray(),
             hand = hand.Select((card, index) => BuildHandCardPayload(combatState, card, index)).ToArray(),
-            enemies = enemies.Select((enemy, index) => BuildEnemyPayload(enemy, index)).ToArray()
+            enemies = enemyPayloads,
+            incoming_damage = incomingDamage,
+            unblocked_damage = unblockedDamage,
+            end_turn_will_kill_player = endTurnWillKillPlayer,
+            lethal_risks = BuildCombatLethalRiskPayloads(
+                incomingDamage,
+                unblockedDamage,
+                playerPayload.current_hp,
+                endTurnWillKillPlayer)
+        };
+    }
+
+    private static int EstimateIncomingDamage(IEnumerable<CombatEnemyPayload> enemies)
+    {
+        return enemies
+            .Where(enemy => enemy.is_alive)
+            .SelectMany(enemy => enemy.intents)
+            .Sum(intent => Math.Max(0, intent.total_damage ?? intent.damage ?? 0));
+    }
+
+    private static CombatLethalRiskPayload[] BuildCombatLethalRiskPayloads(
+        int incomingDamage,
+        int unblockedDamage,
+        int currentHp,
+        bool endTurnWillKillPlayer)
+    {
+        if (!endTurnWillKillPlayer)
+        {
+            return Array.Empty<CombatLethalRiskPayload>();
+        }
+
+        return new[]
+        {
+            new CombatLethalRiskPayload
+            {
+                risk_id = "enemy_intent_damage",
+                source = "enemy_intents",
+                incoming_damage = incomingDamage,
+                unblocked_damage = unblockedDamage,
+                current_hp = currentHp,
+                will_kill_player = true,
+                description = "Ending the turn leaves enemy intent damage at or above current HP after block."
+            }
         };
     }
 
     private static RunPayload? BuildRunPayload(IScreenContext? currentScreen, CombatState? combatState, RunState? runState)
     {
         var player = LocalContext.GetMe(runState);
-        if (player == null)
+        if (runState == null || player == null)
         {
             return null;
         }
@@ -1864,7 +1932,7 @@ internal static class GameStateService
             base_orb_slots = player.BaseOrbSlotCount,
             deck = player.Deck.Cards.Select((card, index) => BuildDeckCardPayload(card, index)).ToArray(),
             relics = player.Relics.Select((relic, index) => BuildRunRelicPayload(relic, index)).ToArray(),
-            players = runState!.Players
+            players = runState.Players
                 .OrderBy(runState.GetPlayerSlotIndex)
                 .Select(otherPlayer => BuildRunPlayerSummaryPayload(runState, otherPlayer, connectedPlayerIds, player.NetId))
                 .ToArray(),
@@ -1936,6 +2004,11 @@ internal static class GameStateService
             ?? new List<CardModel>();
         var playerCombatState = LocalContext.GetMe(combatState)?.PlayerCombatState;
 
+        foreach (var power in combat.player.powers.Concat(combat.enemies.SelectMany(enemy => enemy.powers)))
+        {
+            CollectGlossaryTerms(glossaryTerms, power.name, new[] { power.power_id });
+        }
+
         return new
         {
             player = new
@@ -1945,8 +2018,13 @@ internal static class GameStateService
                 energy = combat.player.energy,
                 stars = combat.player.stars,
                 focus = combat.player.focus,
+                powers = combat.player.powers.Select(FormatPowerLine).ToArray(),
                 orbs = combat.player.orbs.Select(orb => FormatOrbLine(orb)).ToArray()
             },
+            incoming_damage = combat.incoming_damage,
+            unblocked_damage = combat.unblocked_damage,
+            end_turn_will_kill_player = combat.end_turn_will_kill_player,
+            lethal_risks = combat.lethal_risks,
             hand = combat.hand.Select(card =>
                 BuildAgentHandCardPayload(
                     card,
@@ -1962,6 +2040,7 @@ internal static class GameStateService
                 hp = $"{enemy.current_hp}/{enemy.max_hp}",
                 block = enemy.block,
                 intent = enemy.intent,
+                powers = enemy.powers.Select(FormatPowerLine).ToArray(),
                 alive = enemy.is_alive,
                 hittable = enemy.is_hittable
             }).ToArray()
@@ -2032,7 +2111,7 @@ internal static class GameStateService
             max = selection.max_select,
             selected = selection.selected_count,
             confirm = selection.can_confirm,
-            cards = selection.cards.Select(card => BuildAgentChoiceCardPayload(card.index, card.name, card.upgraded, card.energy_cost, card.star_cost, card.costs_x, card.star_costs_x, card.rules_text, glossaryTerms)).ToArray()
+            cards = selection.cards.Select(card => BuildAgentChoiceCardPayload(card.index, card.name, card.upgraded, card.energy_cost, card.star_cost, card.costs_x, card.star_costs_x, card.rules_text, card.keywords, card.mods, glossaryTerms)).ToArray()
         };
     }
 
@@ -2058,7 +2137,7 @@ internal static class GameStateService
                 line = $"{option.reward_type}: {option.description}",
                 claimable = option.claimable
             }).ToArray(),
-            cards = reward.card_options.Select(card => BuildAgentChoiceCardPayload(card.index, card.name, card.upgraded, null, null, false, false, card.rules_text, glossaryTerms)).ToArray(),
+            cards = reward.card_options.Select(card => BuildAgentChoiceCardPayload(card.index, card.name, card.upgraded, null, null, false, false, card.rules_text, card.keywords, card.mods, glossaryTerms)).ToArray(),
             alternatives = reward.alternatives.Select(option => new
             {
                 i = option.index,
@@ -2111,6 +2190,8 @@ internal static class GameStateService
                     card.costs_x,
                     card.star_costs_x,
                     card.rules_text,
+                    card.keywords,
+                    card.mods,
                     card.price,
                     card.enough_gold,
                     glossaryTerms)).ToArray(),
@@ -2304,17 +2385,23 @@ internal static class GameStateService
         bool costsX,
         bool starCostsX,
         string rulesText,
+        string[] keywords,
+        string[] mods,
         HashSet<string> glossaryTerms)
     {
-        var keywords = GetGlossaryMatches(rulesText);
-        CollectGlossaryTerms(glossaryTerms, rulesText);
+        if (keywords.Length == 0)
+        {
+            keywords = GetGlossaryMatches(rulesText, mods);
+        }
+
+        CollectGlossaryTerms(glossaryTerms, rulesText, mods);
 
         return new
         {
             i = index,
             line = FormatCardLine(name, upgraded, 1, energyCost, starCost, costsX, starCostsX, rulesText),
             keywords,
-            mods = Array.Empty<string>()
+            mods
         };
     }
 
@@ -2327,12 +2414,18 @@ internal static class GameStateService
         bool costsX,
         bool starCostsX,
         string rulesText,
+        string[] keywords,
+        string[] mods,
         int price,
         bool enoughGold,
         HashSet<string> glossaryTerms)
     {
-        var keywords = GetGlossaryMatches(rulesText);
-        CollectGlossaryTerms(glossaryTerms, rulesText);
+        if (keywords.Length == 0)
+        {
+            keywords = GetGlossaryMatches(rulesText, mods);
+        }
+
+        CollectGlossaryTerms(glossaryTerms, rulesText, mods);
 
         return new
         {
@@ -2340,7 +2433,7 @@ internal static class GameStateService
             line = $"{FormatCardLine(name, upgraded, 1, energyCost, starCost, costsX, starCostsX, rulesText)} | {price}g",
             affordable = enoughGold,
             keywords,
-            mods = Array.Empty<string>()
+            mods
         };
     }
 
@@ -2404,8 +2497,10 @@ internal static class GameStateService
 
     private static AgentCardDescriptor BuildAgentCardDescriptor(DeckCardPayload card, HashSet<string> glossaryTerms)
     {
-        var keywords = GetGlossaryMatches(card.rules_text);
-        CollectGlossaryTerms(glossaryTerms, card.rules_text);
+        var keywords = card.keywords.Length > 0
+            ? card.keywords
+            : GetGlossaryMatches(card.rules_text, card.mods);
+        CollectGlossaryTerms(glossaryTerms, card.rules_text, card.mods);
 
         return new AgentCardDescriptor(
             card.name,
@@ -2416,7 +2511,7 @@ internal static class GameStateService
             card.star_costs_x,
             card.rules_text,
             keywords,
-            Array.Empty<string>());
+            card.mods);
     }
 
     private static string FormatCardLine(
@@ -2469,6 +2564,13 @@ internal static class GameStateService
     private static string FormatOrbLine(CombatOrbPayload orb)
     {
         return $"{orb.name} 被动{orb.passive_value}/激发{orb.evoke_value}";
+    }
+
+    private static string FormatPowerLine(CombatPowerPayload power)
+    {
+        var suffix = power.amount.HasValue ? $" {power.amount.Value}" : string.Empty;
+        var kind = power.is_debuff ? "debuff" : "buff";
+        return $"{power.name}{suffix} [{kind}:{power.power_id}]";
     }
 
     private static string FormatPotionLine(RunPotionPayload potion)
@@ -2624,6 +2726,30 @@ internal static class GameStateService
         return values.OrderBy(value => value, StringComparer.Ordinal).ToArray();
     }
 
+    private static bool HasCardKeyword(IEnumerable<string> values, params string[] keywords)
+    {
+        return values.Any(value =>
+            keywords.Any(keyword =>
+                string.Equals(value, keyword, StringComparison.OrdinalIgnoreCase)));
+    }
+
+    private static bool CanRemoveCard(CardModel card, string[] mods, string[] keywords)
+    {
+        if (HasCardKeyword(mods.Concat(keywords), "Eternal", "永恒"))
+        {
+            return false;
+        }
+
+        // Ascender's Bane is defined as Eternal in the data files. Keep this as a
+        // conservative fallback if the runtime card model omits keyword metadata.
+        if (string.Equals(card.Id.Entry, "ASCENDERS_BANE", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        return true;
+    }
+
     private static IEnumerable<string> ExtractModifierTokens(object? value)
     {
         if (value == null)
@@ -2638,6 +2764,13 @@ internal static class GameStateService
                 yield return text;
             }
 
+            yield break;
+        }
+
+        var valueType = value.GetType();
+        if (valueType.IsEnum)
+        {
+            yield return value.ToString() ?? string.Empty;
             yield break;
         }
 
@@ -2672,6 +2805,13 @@ internal static class GameStateService
                 yield return entryText;
             }
         }
+
+        var fallback = value.ToString();
+        if (!string.IsNullOrWhiteSpace(fallback) &&
+            !string.Equals(fallback, valueType.FullName, StringComparison.Ordinal))
+        {
+            yield return fallback;
+        }
     }
 
     private static string[] GetGlossaryMatches(string text, params string[][] modifierGroups)
@@ -2680,14 +2820,14 @@ internal static class GameStateService
 
         foreach (var (keyword, _) in AgentKeywordDefinitions)
         {
-            if (!string.IsNullOrWhiteSpace(text) && text.Contains(keyword, StringComparison.Ordinal))
+            if (!string.IsNullOrWhiteSpace(text) && text.Contains(keyword, StringComparison.OrdinalIgnoreCase))
             {
                 values.Add(keyword);
             }
 
             foreach (var modifierGroup in modifierGroups)
             {
-                if (modifierGroup.Any(modifier => modifier.Contains(keyword, StringComparison.Ordinal)))
+                if (modifierGroup.Any(modifier => modifier.Contains(keyword, StringComparison.OrdinalIgnoreCase)))
                 {
                     values.Add(keyword);
                 }
@@ -2764,7 +2904,18 @@ internal static class GameStateService
         ("球位", "球位决定你能同时容纳多少个充能球。"),
         ("附魔", "附魔是卡牌附着的额外词条或效果层。"),
         ("灌注", "灌注表示卡牌带有额外附着效果。"),
-        ("临时", "临时牌通常会在回合结束或打出后离开牌组流转。")
+        ("临时", "临时牌通常会在回合结束或打出后离开牌组流转。"),
+        ("Strength", "Each Strength usually increases attack damage by 1."),
+        ("Dexterity", "Each Dexterity usually increases Block gained by 1."),
+        ("Vulnerable", "A Vulnerable unit takes increased attack damage."),
+        ("Weak", "A Weak unit deals reduced attack damage."),
+        ("Frail", "A Frail unit gains reduced Block."),
+        ("Block", "Block is removed before HP when taking damage."),
+        ("Exhaust", "Exhausted cards leave combat for the current fight."),
+        ("Retain", "Retained cards stay in hand at end of turn."),
+        ("Ethereal", "If this card is in your hand at end of turn, it is Exhausted."),
+        ("Eternal", "Cannot be removed or transformed from your deck."),
+        ("Unplayable", "Cannot be played directly.")
     };
 
     private static MultiplayerPayload? BuildMultiplayerPayload(IScreenContext? currentScreen, RunState? runState)
@@ -3343,6 +3494,9 @@ internal static class GameStateService
         var targetSupported = IsCardTargetSupported(card);
         var targetIndexSpace = GetCardTargetIndexSpace(card);
         var validTargetIndices = GetCardTargetIndices(combatState, card);
+        var rulesText = GetCardRulesText(card);
+        var mods = GetCardModifierTags(card);
+        var keywords = GetGlossaryMatches(rulesText, mods);
 
         return new CombatHandCardPayload
         {
@@ -3350,6 +3504,8 @@ internal static class GameStateService
             card_id = card.Id.Entry,
             name = card.Title,
             upgraded = card.IsUpgraded,
+            card_type = card.Type.ToString(),
+            rarity = card.Rarity.ToString(),
             target_type = card.TargetType.ToString(),
             requires_target = CardRequiresTarget(card),
             target_index_space = targetIndexSpace,
@@ -3358,7 +3514,9 @@ internal static class GameStateService
             star_costs_x = card.HasStarCostX,
             energy_cost = card.EnergyCost.GetWithModifiers(CostModifiers.All),
             star_cost = Math.Max(0, card.GetStarCostWithModifiers()),
-            rules_text = GetCardRulesText(card),
+            rules_text = rulesText,
+            keywords = keywords,
+            mods = mods,
             playable = targetSupported && reason == UnplayableReason.None,
             unplayable_reason = targetSupported
                 ? GetUnplayableReasonCode(reason)
@@ -3661,6 +3819,8 @@ internal static class GameStateService
     private static RewardCardOptionPayload BuildRewardCardOptionPayload(NCardHolder holder, int index)
     {
         var card = holder.CardModel;
+        var rulesText = GetCardRulesText(card);
+        var mods = GetCardModifierTags(card);
 
         return new RewardCardOptionPayload
         {
@@ -3668,7 +3828,9 @@ internal static class GameStateService
             card_id = card?.Id.Entry ?? string.Empty,
             name = card?.Title ?? string.Empty,
             upgraded = card?.IsUpgraded ?? false,
-            rules_text = GetCardRulesText(card)
+            rules_text = rulesText,
+            keywords = GetGlossaryMatches(rulesText, mods),
+            mods = mods
         };
     }
 
@@ -3928,6 +4090,8 @@ internal static class GameStateService
     private static ShopCardPayload BuildShopCardPayload(MerchantCardEntry entry, int index, string category)
     {
         var card = entry.CreationResult?.Card;
+        var rulesText = GetCardRulesText(card);
+        var mods = GetCardModifierTags(card);
         return new ShopCardPayload
         {
             index = index,
@@ -3941,7 +4105,9 @@ internal static class GameStateService
             star_costs_x = card?.HasStarCostX ?? false,
             energy_cost = card?.EnergyCost.GetWithModifiers(CostModifiers.All) ?? 0,
             star_cost = card != null ? Math.Max(0, card.GetStarCostWithModifiers()) : 0,
-            rules_text = GetCardRulesText(card),
+            rules_text = rulesText,
+            keywords = GetGlossaryMatches(rulesText, mods),
+            mods = mods,
             price = entry.IsStocked ? entry.Cost : 0,
             on_sale = entry.IsOnSale,
             is_stocked = entry.IsStocked,
@@ -4005,6 +4171,10 @@ internal static class GameStateService
 
     private static DeckCardPayload BuildDeckCardPayload(CardModel card, int index)
     {
+        var rulesText = GetCardRulesText(card);
+        var mods = GetCardModifierTags(card);
+        var keywords = GetGlossaryMatches(rulesText, mods);
+
         return new DeckCardPayload
         {
             index = index,
@@ -4017,12 +4187,18 @@ internal static class GameStateService
             star_costs_x = card.HasStarCostX,
             energy_cost = card.EnergyCost.GetWithModifiers(CostModifiers.All),
             star_cost = Math.Max(0, card.GetStarCostWithModifiers()),
-            rules_text = GetCardRulesText(card)
+            rules_text = rulesText,
+            keywords = keywords,
+            mods = mods,
+            can_remove = CanRemoveCard(card, mods, keywords)
         };
     }
 
     private static SelectionCardPayload BuildSelectionCardPayload(CardModel card, int index)
     {
+        var rulesText = GetCardRulesText(card);
+        var mods = GetCardModifierTags(card);
+
         return new SelectionCardPayload
         {
             index = index,
@@ -4035,7 +4211,10 @@ internal static class GameStateService
             star_costs_x = card.HasStarCostX,
             energy_cost = card.EnergyCost.GetWithModifiers(CostModifiers.All),
             star_cost = Math.Max(0, card.GetStarCostWithModifiers()),
-            rules_text = GetCardRulesText(card)
+            rules_text = rulesText,
+            keywords = GetGlossaryMatches(rulesText, mods),
+            mods = mods,
+            selectable = true
         };
     }
 
@@ -4667,6 +4846,31 @@ internal sealed class CombatPayload
     public CombatHandCardPayload[] hand { get; init; } = Array.Empty<CombatHandCardPayload>();
 
     public CombatEnemyPayload[] enemies { get; init; } = Array.Empty<CombatEnemyPayload>();
+
+    public int incoming_damage { get; init; }
+
+    public int unblocked_damage { get; init; }
+
+    public bool end_turn_will_kill_player { get; init; }
+
+    public CombatLethalRiskPayload[] lethal_risks { get; init; } = Array.Empty<CombatLethalRiskPayload>();
+}
+
+internal sealed class CombatLethalRiskPayload
+{
+    public string risk_id { get; init; } = string.Empty;
+
+    public string source { get; init; } = string.Empty;
+
+    public int incoming_damage { get; init; }
+
+    public int unblocked_damage { get; init; }
+
+    public int current_hp { get; init; }
+
+    public bool will_kill_player { get; init; }
+
+    public string description { get; init; } = string.Empty;
 }
 
 internal sealed class RunPayload
@@ -5009,6 +5213,10 @@ internal sealed class ShopCardPayload
 
     public string rules_text { get; init; } = string.Empty;
 
+    public string[] keywords { get; init; } = Array.Empty<string>();
+
+    public string[] mods { get; init; } = Array.Empty<string>();
+
     public int price { get; init; }
 
     public bool on_sale { get; init; }
@@ -5214,6 +5422,10 @@ internal sealed class CombatHandCardPayload
 
     public bool upgraded { get; init; }
 
+    public string card_type { get; init; } = string.Empty;
+
+    public string rarity { get; init; } = string.Empty;
+
     public string target_type { get; init; } = string.Empty;
 
     public bool requires_target { get; init; }
@@ -5231,6 +5443,10 @@ internal sealed class CombatHandCardPayload
     public int star_cost { get; init; }
 
     public string rules_text { get; init; } = string.Empty;
+
+    public string[] keywords { get; init; } = Array.Empty<string>();
+
+    public string[] mods { get; init; } = Array.Empty<string>();
 
     public bool playable { get; init; }
 
@@ -5359,6 +5575,10 @@ internal sealed class RewardCardOptionPayload
     public bool upgraded { get; init; }
 
     public string rules_text { get; init; } = string.Empty;
+
+    public string[] keywords { get; init; } = Array.Empty<string>();
+
+    public string[] mods { get; init; } = Array.Empty<string>();
 }
 
 internal sealed class RewardAlternativePayload
@@ -5391,6 +5611,12 @@ internal sealed class DeckCardPayload
     public int star_cost { get; init; }
 
     public string rules_text { get; init; } = string.Empty;
+
+    public string[] keywords { get; init; } = Array.Empty<string>();
+
+    public string[] mods { get; init; } = Array.Empty<string>();
+
+    public bool can_remove { get; init; } = true;
 }
 
 internal sealed class SelectionCardPayload
@@ -5416,6 +5642,12 @@ internal sealed class SelectionCardPayload
     public int star_cost { get; init; }
 
     public string rules_text { get; init; } = string.Empty;
+
+    public string[] keywords { get; init; } = Array.Empty<string>();
+
+    public string[] mods { get; init; } = Array.Empty<string>();
+
+    public bool selectable { get; init; } = true;
 }
 
 internal sealed class RunRelicPayload

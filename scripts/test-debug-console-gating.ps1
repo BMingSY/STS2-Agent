@@ -113,7 +113,7 @@ class CapturingClient(Sts2Client):
 
 
 async def main() -> None:
-    server = create_server()
+    server = create_server(tool_profile="guided")
     tools = [tool.name for tool in await server.list_tools()]
     client = CapturingClient()
     client_error = None

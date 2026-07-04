@@ -140,7 +140,7 @@ class WaitBehaviorTests(unittest.TestCase):
 
     def test_wait_until_actionable_returns_immediately_when_state_is_actionable(self) -> None:
         client = DummyClient(states=[{"available_actions": ["proceed"]}])
-        server = create_server(client=client)
+        server = create_server(client=client, tool_profile="guided")
         tool = asyncio.run(server.get_tool("wait_until_actionable"))
 
         result = tool.fn(timeout_seconds=20.0)
@@ -158,7 +158,7 @@ class WaitBehaviorTests(unittest.TestCase):
                 {"available_actions": ["proceed"]},
             ]
         )
-        server = create_server(client=client)
+        server = create_server(client=client, tool_profile="guided")
         tool = asyncio.run(server.get_tool("wait_until_actionable"))
 
         with patch("sts2_mcp.server.time.monotonic", new=clock.monotonic):

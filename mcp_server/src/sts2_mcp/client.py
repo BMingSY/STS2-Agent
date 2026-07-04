@@ -7,7 +7,7 @@ import socket
 import time
 from dataclasses import dataclass
 from typing import Any, Iterable, Iterator
-from urllib import error, request
+from urllib import error, parse, request
 
 logger = logging.getLogger("sts2_mcp")
 
@@ -82,6 +82,79 @@ class Sts2Client:
     def get_available_actions(self) -> list[dict[str, Any]]:
         payload = self._request("GET", "/actions/available")
         return list(payload.get("actions", []))
+
+    def get_current_decision(
+        self,
+        *,
+        profile: str = "ai_safe",
+        include_raw_state: bool = False,
+        include_relevant_game_data: bool = False,
+    ) -> dict[str, Any]:
+        query = parse.urlencode(
+            {
+                "profile": profile,
+                "include_raw_state": str(include_raw_state).lower(),
+                "include_relevant_game_data": str(include_relevant_game_data).lower(),
+            }
+        )
+        return self._request("GET", f"/v2/decision/current?{query}")
+
+    def wait_for_decision(
+        self,
+        *,
+        timeout_ms: int = 20_000,
+        profile: str = "ai_safe",
+        include_raw_state: bool = False,
+        include_relevant_game_data: bool = True,
+        after_decision_id: str | None = None,
+    ) -> dict[str, Any]:
+        return self._request(
+            "POST",
+            "/v2/decision/wait",
+            payload={
+                "timeout_ms": timeout_ms,
+                "profile": profile,
+                "include_raw_state": include_raw_state,
+                "include_relevant_game_data": include_relevant_game_data,
+                "after_decision_id": after_decision_id,
+            },
+            is_action=True,
+        )
+
+    def take_action(
+        self,
+        *,
+        decision_id: str,
+        action_id: str,
+        params: dict[str, Any] | None = None,
+        client_note: str | None = None,
+    ) -> dict[str, Any]:
+        return self._request(
+            "POST",
+            "/v2/decision/act",
+            payload={
+                "decision_id": decision_id,
+                "action_id": action_id,
+                "params": params or {},
+                "client_note": client_note,
+            },
+            is_action=True,
+        )
+
+    def lookup_game_data(
+        self,
+        *,
+        items: list[dict[str, Any]],
+        fields: list[str] | None = None,
+    ) -> dict[str, Any]:
+        return self._request(
+            "POST",
+            "/v2/data/lookup",
+            payload={
+                "items": items,
+                "fields": fields or [],
+            },
+        )
 
     def iter_events(
         self,
